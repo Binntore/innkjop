@@ -1,0 +1,434 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
+import { getFirestore, collection, doc, setDoc, addDoc, updateDoc, onSnapshot, query, deleteDoc } from 'firebase/firestore';
+import { 
+  LayoutDashboard, 
+  Package, 
+  ShoppingCart, 
+  History, 
+  CheckCircle2, 
+  AlertTriangle, 
+  Plus, 
+  ArrowUpRight, 
+  ArrowDownLeft, 
+  Settings,
+  RefreshCcw,
+  Search,
+  ChevronRight,
+  User,
+  LogOut
+} from 'lucide-react';
+
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'poweroffice-inventory-v1';
+
+// PowerOffice GO Credentials (provided by user)
+const POWEROFFICE_CREDS = {
+  applicationKey: "a44b5774-ec58-425d-ae85-e268701b9720",
+  clientKey: "14873219-fa02-746b-23de-3a383de36115",
+  clientId: "c0be4bb8-3960-40ba-97cc-4c32ef03977c",
+  subscriptionKey: "2abbd71d945a41d2b100e4505324d730"
+};
+
+const UI_PAGES = {
+  DASHBOARD: 'dashboard',
+  INVENTORY: 'inventory',
+  PURCHASING: 'purchasing',
+  HISTORY: 'history',
+  SETTINGS: 'settings'
+};
+
+const ORDER_STATUS = {
+  PENDING: 'Venter på godkjenning',
+  APPROVED: 'Godkjent / Bestilt',
+  RECEIVED: 'Mottatt',
+  CANCELLED: 'Kansellert'
+};
+
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [activePage, setActivePage] = useState(UI_PAGES.DASHBOARD);
+  const [products, setProducts] = useState([]);
+  const [suppliers, setSuppliers] = useState([]); // Ny state for leverandører
+  const [orders, setOrders] = useState([]);
+  const [history, setHistory] = useState([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [syncStatus, setSyncStatus] = useState('Idle');
+
+  useEffect(() => {
+    // ... existing auth code ...
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+
+    const publicPath = `artifacts/${appId}/public/data`;
+    
+    const unsubProducts = onSnapshot(collection(db, publicPath, 'products'), (snapshot) => {
+      setProducts(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+      setIsLoading(false);
+    }, (err) => console.error("Snapshot error (products):", err));
+
+    const unsubSuppliers = onSnapshot(collection(db, publicPath, 'suppliers'), (snapshot) => {
+      setSuppliers(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+    }, (err) => console.error("Snapshot error (suppliers):", err));
+
+    const unsubOrders = onSnapshot(collection(db, publicPath, 'orders'), (snapshot) => {
+      setOrders(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+    }, (err) => console.error("Snapshot error (orders):", err));
+
+    const unsubHistory = onSnapshot(collection(db, publicPath, 'history'), (snapshot) => {
+      const logs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setHistory(logs.sort((a, b) => b.timestamp - a.timestamp));
+    }, (err) => console.error("Snapshot error (history):", err));
+
+    return () => {
+      unsubProducts();
+      unsubSuppliers();
+      unsubOrders();
+      unsubHistory();
+    };
+  }, [user]);
+
+  const powerOfficeService = {
+    async fullSync() {
+      setSyncStatus('Synkroniserer med POGO...');
+      try {
+        await this.syncSuppliers();
+        await this.syncProducts();
+        setSyncStatus('Fullført');
+        setTimeout(() => setSyncStatus('Idle'), 3000);
+      } catch (error) {
+        setSyncStatus('Synk feilet');
+      }
+    },
+
+    async syncProducts() {
+      console.log("GET https://api.poweroffice.no/v2/Product - Henter navn, artikkelnr, kostpris og lagerantall");
+      // Simulerer data fra POGO API
+      const mockPOGOProducts = [
+        { code: '1001', name: 'Standard Hylle', costPrice: 450, currentStock: 12 },
+        { code: '2005', name: 'Kontorstol Pro', costPrice: 1200, currentStock: 4 }
+      ];
+      
+      for (const p of mockPOGOProducts) {
+        const existing = products.find(prod => prod.sku === p.code);
+        if (existing) {
+          await updateDoc(doc(db, `artifacts/${appId}/public/data/products`, existing.id), {
+            name: p.name,
+            costPrice: p.costPrice,
+            quantity: p.currentStock,
+            lastSynced: Date.now()
+          });
+        } else {
+          await addDoc(collection(db, `artifacts/${appId}/public/data/products`), {
+            sku: p.code,
+            name: p.name,
+            costPrice: p.costPrice,
+            quantity: p.currentStock,
+            minStock: 5,
+            lastSynced: Date.now()
+          });
+        }
+      }
+    },
+
+    async syncSuppliers() {
+      console.log("GET https://api.poweroffice.no/v2/Supplier - Henter adresser og kontaktinfo");
+      const mockPOGOSuppliers = [
+        { name: 'Lagergrossisten AS', address: 'Industriveien 12', zip: '0150', city: 'Oslo', contact: 'Ola Nordmann' },
+        { name: 'Kontorutstyr Nord', address: 'Storgata 4', zip: '9008', city: 'Tromsø', contact: 'Kari Jensen' }
+      ];
+
+      for (const s of mockPOGOSuppliers) {
+        const existing = suppliers.find(sup => sup.name === s.name);
+        if (!existing) {
+          await addDoc(collection(db, `artifacts/${appId}/public/data/suppliers`), s);
+        }
+      }
+    },
+
+    async updatePOGOStock(productId, newTotal) {
+      const product = products.find(p => p.id === productId);
+      console.log(`POST https://api.poweroffice.no/v2/Product/${product?.sku}/StockAdjustment`, {
+        newQuantity: newTotal,
+        reason: "Mottak fra Innkjøpsapp"
+      });
+      // I virkeligheten ville vi her sendt en StockAdjustment eller fullført en PurchaseOrder
+    }
+  };
+
+  const handleOrderReceipt = async (orderId) => {
+    const order = orders.find(o => o.id === orderId);
+    if (!order) return;
+
+    for (const item of order.items) {
+      const product = products.find(p => p.id === item.productId);
+      if (product) {
+        const newQty = (product.quantity || 0) + item.quantity;
+        await updateInventory(item.productId, item.quantity);
+        await addStockLog(item.productId, item.quantity, 'IN', `Mottak fra ordre #${orderId.slice(-6)}`);
+        
+        // Push oppdatering til PowerOffice GO
+        await powerOfficeService.updatePOGOStock(item.productId, newQty);
+      }
+    }
+
+    await updateDoc(doc(db, `artifacts/${appId}/public/data/orders`, orderId), {
+      status: ORDER_STATUS.RECEIVED,
+      receivedAt: Date.now()
+    });
+  };
+
+  if (!user) return <div className="flex items-center justify-center h-screen bg-gray-50">Autentiserer...</div>;
+
+  return (
+    <div className="flex h-screen bg-slate-50 text-slate-900 font-sans">
+      {/* ... sidebar unchanged ... */}
+      <aside className="w-64 bg-slate-900 text-white flex flex-col shadow-xl">
+        <div className="p-6">
+          <div className="flex items-center gap-3 mb-8">
+            <div className="p-2 bg-indigo-600 rounded-lg">
+              <ShoppingCart className="w-6 h-6" />
+            </div>
+            <h1 className="text-xl font-bold tracking-tight">PO-Lager</h1>
+          </div>
+          <nav className="space-y-1">
+            <NavItem active={activePage === UI_PAGES.DASHBOARD} icon={<LayoutDashboard size={20} />} label="Dashbord" onClick={() => setActivePage(UI_PAGES.DASHBOARD)} />
+            <NavItem active={activePage === UI_PAGES.INVENTORY} icon={<Package size={20} />} label="Lager" onClick={() => setActivePage(UI_PAGES.INVENTORY)} />
+            <NavItem active={activePage === UI_PAGES.PURCHASING} icon={<ShoppingCart size={20} />} label="Innkjøp" onClick={() => setActivePage(UI_PAGES.PURCHASING)} />
+            <NavItem active={activePage === UI_PAGES.HISTORY} icon={<History size={20} />} label="Vareflyt" onClick={() => setActivePage(UI_PAGES.HISTORY)} />
+          </nav>
+        </div>
+        {/* ... bottom sidebar ... */}
+        <div className="mt-auto p-6 border-t border-slate-800">
+          <NavItem active={activePage === UI_PAGES.SETTINGS} icon={<Settings size={20} />} label="Integrasjon" onClick={() => setActivePage(UI_PAGES.SETTINGS)} />
+          <div className="mt-4 flex items-center gap-3 px-3 py-2 text-slate-400">
+            <User size={18} />
+            <span className="text-xs truncate">{user.uid}</span>
+          </div>
+        </div>
+      </aside>
+
+      <main className="flex-1 overflow-y-auto">
+        <header className="bg-white border-b sticky top-0 z-10 px-8 py-4 flex justify-between items-center">
+          <h2 className="text-xl font-semibold capitalize">{activePage === 'dashboard' ? 'Oversikt' : activePage}</h2>
+          <div className="flex items-center gap-4">
+            {syncStatus !== 'Idle' && (
+              <span className="text-sm bg-indigo-50 text-indigo-700 px-3 py-1 rounded-full animate-pulse flex items-center gap-2">
+                <RefreshCcw size={14} className="animate-spin" /> {syncStatus}
+              </span>
+            )}
+            <button onClick={() => powerOfficeService.fullSync()} className="flex items-center gap-2 text-sm font-medium text-slate-600 hover:text-indigo-600 transition-colors">
+              <RefreshCcw size={18} /> Synkroniser alt
+            </button>
+          </div>
+        </header>
+
+        <div className="p-8">
+          {activePage === UI_PAGES.DASHBOARD && <Dashboard products={products} orders={orders} history={history} />}
+          {activePage === UI_PAGES.INVENTORY && <Inventory products={products} updateInventory={updateInventory} addStockLog={addStockLog} />}
+          {activePage === UI_PAGES.PURCHASING && <Purchasing products={products} suppliers={suppliers} orders={orders} onApprove={handleOrderApproval} onReceive={handleOrderReceipt} appId={appId} />}
+          {activePage === UI_PAGES.HISTORY && <StockFlow history={history} />}
+          {activePage === UI_PAGES.SETTINGS && <SettingsPage suppliers={suppliers} />}
+        </div>
+      </main>
+    </div>
+  );
+}
+
+function Inventory({ products, addStockLog, updateInventory }) {
+  // ... existing filtering logic ...
+  const [searchTerm, setSearchTerm] = useState('');
+  const filtered = products.filter(p => p.name.toLowerCase().includes(searchTerm.toLowerCase()) || (p.sku && p.sku.toLowerCase().includes(searchTerm.toLowerCase())));
+
+  return (
+    <div className="bg-white rounded-xl shadow-sm border overflow-hidden">
+      <div className="p-6 border-b flex justify-between items-center">
+        <div className="relative w-96">
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={18} />
+          <input type="text" placeholder="Søk i varer eller artikkelnr..." className="pl-10 pr-4 py-2 w-full border rounded-lg" value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} />
+        </div>
+      </div>
+      <table className="w-full text-left">
+        <thead className="bg-slate-50 text-slate-500 uppercase text-xs font-bold">
+          <tr>
+            <th className="px-6 py-4">Artikkel / Navn</th>
+            <th className="px-6 py-4">Kostpris (POGO)</th>
+            <th className="px-6 py-4 text-center">Lagerstatus</th>
+            <th className="px-6 py-4">Status</th>
+            <th className="px-6 py-4 text-right">Justering</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y">
+          {filtered.map(product => (
+            <tr key={product.id} className="hover:bg-slate-50">
+              <td className="px-6 py-4">
+                <div className="font-bold text-indigo-600">{product.sku}</div>
+                <div className="text-sm font-medium">{product.name}</div>
+              </td>
+              <td className="px-6 py-4 text-sm font-mono">
+                {product.costPrice ? `${product.costPrice},-` : 'N/A'}
+              </td>
+              <td className="px-6 py-4 text-center font-bold text-lg">
+                {product.quantity}
+              </td>
+              <td className="px-6 py-4">
+                {product.quantity <= (product.minStock || 0) ? 
+                  <span className="bg-red-100 text-red-700 px-2 py-1 rounded text-[10px] font-bold">LAVT</span> : 
+                  <span className="bg-green-100 text-green-700 px-2 py-1 rounded text-[10px] font-bold">OK</span>
+                }
+              </td>
+              <td className="px-6 py-4 text-right space-x-2">
+                <button onClick={() => updateInventory(product.id, -1)} className="p-2 bg-slate-100 rounded hover:bg-red-50 hover:text-red-600"><ArrowDownLeft size={16}/></button>
+                <button onClick={() => updateInventory(product.id, 1)} className="p-2 bg-slate-100 rounded hover:bg-green-50 hover:text-green-600"><ArrowUpRight size={16}/></button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function Purchasing({ products, suppliers, orders, onApprove, onReceive, appId }) {
+  const [isCreating, setIsCreating] = useState(false);
+  const [selectedSupplier, setSelectedSupplier] = useState('');
+  const [orderItems, setOrderItems] = useState([{ productId: '', quantity: 1 }]);
+
+  const handleCreateOrder = async (e) => {
+    e.preventDefault();
+    const supplier = suppliers.find(s => s.id === selectedSupplier);
+    const payload = {
+      items: orderItems,
+      supplierName: supplier?.name || 'Ukjent',
+      supplierInfo: supplier || null,
+      status: ORDER_STATUS.PENDING,
+      createdAt: Date.now(),
+    };
+    await addDoc(collection(db, `artifacts/${appId}/public/data/orders`), payload);
+    setIsCreating(false);
+    setOrderItems([{ productId: '', quantity: 1 }]);
+    setSelectedSupplier('');
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex justify-between items-center">
+        <h3 className="text-xl font-bold">Innkjøpsordrer</h3>
+        <button onClick={() => setIsCreating(true)} className="bg-indigo-600 text-white px-6 py-2 rounded-lg font-bold flex items-center gap-2">
+          <Plus size={18} /> Ny Bestilling
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 gap-4">
+        {orders.map(order => (
+          <div key={order.id} className="bg-white border rounded-xl shadow-sm">
+            <div className="p-4 border-b flex justify-between items-center bg-slate-50">
+              <div>
+                <div className="text-xs font-bold text-slate-400 uppercase">Leverandør</div>
+                <div className="font-bold">{order.supplierName}</div>
+              </div>
+              <div className={`px-3 py-1 rounded-full text-[10px] font-bold ${
+                order.status === ORDER_STATUS.RECEIVED ? 'bg-green-100 text-green-700' : 'bg-indigo-100 text-indigo-700'
+              }`}>
+                {order.status}
+              </div>
+            </div>
+            <div className="p-4">
+              {order.items.map((item, i) => {
+                const prod = products.find(p => p.id === item.productId);
+                return <div key={i} className="flex justify-between text-sm py-1 border-b border-dashed">
+                  <span>{prod?.sku} - {prod?.name}</span>
+                  <span className="font-bold">x{item.quantity}</span>
+                </div>
+              })}
+              <div className="mt-4 flex justify-end gap-2">
+                {order.status === ORDER_STATUS.PENDING && (
+                  <button onClick={() => onApprove(order.id)} className="bg-indigo-600 text-white px-4 py-2 rounded text-sm font-bold">Godkjenn</button>
+                )}
+                {order.status === ORDER_STATUS.APPROVED && (
+                  <button onClick={() => onReceive(order.id)} className="bg-green-600 text-white px-4 py-2 rounded text-sm font-bold">Motta Varer</button>
+                )}
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {isCreating && (
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl w-full max-w-lg p-6">
+            <h3 className="text-xl font-bold mb-6">Opprett Innkjøp</h3>
+            <form onSubmit={handleCreateOrder} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-500 uppercase mb-1">Velg Leverandør (fra POGO)</label>
+                <select required className="w-full border p-2 rounded" value={selectedSupplier} onChange={e => setSelectedSupplier(e.target.value)}>
+                  <option value="">Velg...</option>
+                  {suppliers.map(s => <option key={s.id} value={s.id}>{s.name} ({s.city})</option>)}
+                </select>
+              </div>
+              {orderItems.map((item, idx) => (
+                <div key={idx} className="flex gap-2">
+                  <select className="flex-1 border p-2 rounded" value={item.productId} onChange={e => {
+                    const n = [...orderItems]; n[idx].productId = e.target.value; setOrderItems(n);
+                  }}>
+                    <option value="">Velg Vare...</option>
+                    {products.map(p => <option key={p.id} value={p.id}>{p.sku} - {p.name}</option>)}
+                  </select>
+                  <input type="number" className="w-20 border p-2 rounded" value={item.quantity} onChange={e => {
+                    const n = [...orderItems]; n[idx].quantity = Number(e.target.value); setOrderItems(n);
+                  }} />
+                </div>
+              ))}
+              <div className="flex gap-2 pt-4">
+                <button type="button" onClick={() => setIsCreating(false)} className="flex-1 py-2 border rounded">Avbryt</button>
+                <button type="submit" className="flex-1 py-2 bg-indigo-600 text-white rounded font-bold">Send til Godkjenning</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SettingsPage({ suppliers }) {
+  return (
+    <div className="space-y-8">
+      <div className="bg-white p-6 rounded-xl border">
+        <h3 className="text-lg font-bold mb-4">PowerOffice GO Integrasjonsnøkler</h3>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+           <KeyDisplay label="Application Key" value={POWEROFFICE_CREDS.applicationKey} />
+           <KeyDisplay label="Client ID" value={POWEROFFICE_CREDS.clientId} />
+        </div>
+      </div>
+
+      <div className="bg-white p-6 rounded-xl border">
+        <h3 className="text-lg font-bold mb-4 flex items-center gap-2">
+          <User size={20} className="text-indigo-600" /> Leverandørregister (Synkronisert)
+        </h3>
+        <div className="divide-y">
+          {suppliers.map(s => (
+            <div key={s.id} className="py-4 flex justify-between items-start">
+              <div>
+                <div className="font-bold">{s.name}</div>
+                <div className="text-sm text-slate-500">{s.address}, {s.zip} {s.city}</div>
+              </div>
+              <div className="text-right">
+                <div className="text-xs font-bold text-slate-400">KONTAKTPERSON</div>
+                <div className="text-sm">{s.contact}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+// ... existing components ...
